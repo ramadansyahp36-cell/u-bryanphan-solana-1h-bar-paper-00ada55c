@@ -49,7 +49,9 @@ LATE_BAR = 58            # scored bars after which the dip threshold eases
 
 closes = {}              # symbol -> [log close, ...] in arrival order
 open_trades = {}         # symbol -> dict(kind, entry_log, peak_log, seq)
+cooldown_until = {}      # symbol -> seq before which it is not re-bought
 fills = 0
+COOLDOWN_BARS = 6        # after an exit, let the same washout settle
 
 
 def ema_log(values, span):
@@ -71,7 +73,7 @@ def on_batch(state, batch):
     scored_seq = state.seq - state.warmup_bars
     dip_drop = DIP_DROP_LATE if (scored_seq >= LATE_BAR and fills < MIN_FILLS) else DIP_DROP
     orders = []
-    cash_left = state.cash
+    candidates = []  # (priority, symbol, kind, weight); deepest washout first
 
     for symbol in sorted(closes):
         hist = closes[symbol]
@@ -101,20 +103,25 @@ def on_batch(state, batch):
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
                 del open_trades[symbol]
+                cooldown_until[symbol] = state.seq + COOLDOWN_BARS
             continue
 
         if held is not None:
             continue  # a position we did not open this run: leave it alone
-
-        kind = None
-        weight = 0.0
-        if last - hist[-1 - DIP_LOOKBACK] < -dip_drop and last - hist[-25] > -CRASH_GUARD:
-            kind, weight = "dip", DIP_WEIGHT
-        elif last - hist[-13] > TREND_RISE and last > ema_log(hist[-24:], 12):
-            kind, weight = "trend", TREND_WEIGHT
-        if kind is None:
+        if state.seq < cooldown_until.get(symbol, -1):
             continue
 
+        fall = hist[-1 - DIP_LOOKBACK] - last
+        if fall > dip_drop and last - hist[-25] > -CRASH_GUARD:
+            candidates.append((-fall, symbol, "dip", DIP_WEIGHT))
+        elif last - hist[-13] > TREND_RISE and last > ema_log(hist[-24:], 12):
+            candidates.append((-(last - hist[-13]) / 2, symbol, "trend", TREND_WEIGHT))
+
+    # Cash is finite and the weight cap binds per symbol, so when several
+    # assets wash out on the same bar the deepest fall gets funded first
+    # instead of whichever ticker sorts first.
+    cash_left = state.cash
+    for _priority, symbol, kind, weight in sorted(candidates):
         spend = int(state.equity * weight)
         spend = min(spend, state.weight_room(symbol), cash_left)
         if spend < int(state.hello["fees"]["min_notional_quote_units"]):
@@ -128,8 +135,8 @@ def on_batch(state, batch):
         cash_left -= spend
         open_trades[symbol] = {
             "kind": kind,
-            "entry_log": last,
-            "peak_log": last,
+            "entry_log": closes[symbol][-1],
+            "peak_log": closes[symbol][-1],
             "seq": state.seq,
         }
 
